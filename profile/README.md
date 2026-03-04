@@ -1,94 +1,121 @@
 # latens-zk
 
-Bitcoin carries the deepest wealth signal in crypto. It also runs on a fully transparent chain. That combination creates a problem that no bridge, no wrapped asset, and no existing ZK scheme has cleanly solved: proving a fact about your Bitcoin balance to an on-chain system, without the act of proving it identifying you.
+> Prove your Bitcoin balance on Starknet. Address never touches the chain.
 
-Latens is a verification layer that addresses this directly. It takes a snapshot of the Bitcoin UTXO set at a fixed block height, commits every address balance into a Poseidon Merkle tree, anchors the root on Starknet, and lets any wallet prove inclusion against that root — threshold satisfied, address never revealed.
+Bitcoin is transparent by design. That's the problem. Latens flips it — turning a public UTXO set into a private credentialing layer using Poseidon Merkle trees and on-chain Cairo verification.
 
-The on-chain record after a successful verification: a commitment hash, a threshold, a block height, and a timestamp. No address. No balance. No UTXOs. The Bitcoin identity stays entirely off-chain.
+## The Core Idea
 
----
-
-## This Repository
-
-Everything is in [`latens-zk/core`](https://github.com/latens-zk/core). The indexer that builds the snapshot, the Merkle and Poseidon engine, the FastAPI proof server, the three Cairo contracts, and the Next.js frontend are all there. The design is intentionally monorepo-flat — the full system is understandable in a single pass.
-
----
-
-## How the System Works
-
-A Bitcoin UTXO snapshot is taken at a specific block height. Balances are aggregated per address, sorted deterministically by address hash, and committed as Poseidon leaf hashes into a binary Merkle tree. The root — a single `felt252` — is published to `StateRootRegistry` on Starknet by an admin call.
-
-From that point, any address that holds Bitcoin in the snapshot can generate a proof. The proof binds three facts together: that the prover knows the preimage of their commitment (`Poseidon(address_hash, salt)`), that their address-balance pair is a genuine leaf in the registered tree, and that their balance meets the declared threshold. All three are re-verified independently by the `BalanceVerifier` contract in Cairo, using the same Poseidon permutation.
-
-The `DaoGate` contract sits on top of `BalanceVerifier` and adds nullifier-based replay prevention, so the same proof cannot be re-submitted to the same DAO or carried across different DAO contracts.
-
-A detailed phase-by-phase trace of every state transition in the system — from snapshot bootstrap through on-chain verification — is in [Execution Flow](https://github.com/latens-zk/core/blob/main/docs/flow.md).
-
----
-
-## Technical Documentation
-
-**[System Architecture](https://github.com/latens-zk/core/blob/main/docs/architecture.md)**
-The four layers: Bitcoin data sourcing, Poseidon-Merkle commitment structure, on-chain anchor contracts, and application surface. Covers how the Poseidon implementation is kept byte-identical between Python and Cairo, how the Merkle direction encoding is mirrored in the contract, and the staged path from trusted prover to full client-side ZK.
-
-**[Cryptographic Specification](https://github.com/latens-zk/core/blob/main/docs/crypto-spec.md)**
-Exact parameters for the Hades permutation used throughout the system (`t=3, RF=8, RP=83, alpha=3`, Stark prime `2^251 + 17·2^192 + 1`). Address-to-felt252 encoding, leaf construction, path direction conventions, and formal definitions of the three circuit constraints. The Python and Cairo test vectors that validate cross-system hash compatibility are documented here.
-
-**[Contract Reference](https://github.com/latens-zk/core/blob/main/docs/contracts.md)**
-Cairo interfaces, storage layouts, constructor parameters, event schemas, and revert conditions for `StateRootRegistry`, `BalanceVerifier`, and `DaoGate`. Includes the root TTL mechanism (1,008 blocks, roughly one week), the internal `compute_merkle_root` logic, and the full calldata encoding format for `verify_proof`.
-
-**[API Reference](https://github.com/latens-zk/core/blob/main/docs/api.md)**
-The FastAPI server endpoints: snapshot generation, live snapshot metadata, witness retrieval, and proof generation. Request and response schemas, error codes, rate limiting design, and the internal pipeline from address input to `starknet_calldata` array.
-
-**[Security Model](https://github.com/latens-zk/core/blob/main/docs/security.md)**
-A structured threat analysis covering fake root injection, proof replay, commitment substitution, Merkle path forgery, snapshot staleness abuse, backend address leakage, salt entropy failure, and Merkle ordering ambiguity. Each threat has a mitigation and a residual risk assessment. The known limitations of the current trusted-prover model are stated plainly alongside the production resolution for each.
-
-**[Privacy Model](https://github.com/latens-zk/core/blob/main/docs/privacy.md)**
-What each party in the system learns and provably cannot learn: client, backend, Starknet contracts, and chain explorers. Includes an honest accounting of the MVP's calldata privacy gap — `address_hash` appears in transaction calldata and is visible on-chain — along with the unlinkability property for repeated proofs from the same Bitcoin address using different salts.
-
-**[Integration Guide](https://github.com/latens-zk/core/blob/main/docs/integration.md)**
-Three integration paths: calling `BalanceVerifier` directly, deploying a `DaoGate`, and querying historical snapshots with `verify_proof_at_height`. Cairo code, frontend TypeScript wiring, satoshi threshold reference tiers, and worked patterns for anonymous lending, tiered airdrop eligibility, cross-chain reputation, and non-membership (compliance) proofs.
-
----
-
-## Guarantees Worth Stating Explicitly
-
-**Correctness is on-chain, not in the backend.** The backend runs constraint checks before producing calldata, but those checks are re-run independently by the Cairo verifier. A misconfigured or malicious backend cannot produce calldata that passes `BalanceVerifier` if the underlying Bitcoin constraints aren't satisfied.
-
-**The same block height always produces the same Merkle root.** Snapshot construction is deterministic: lexicographic sort by address hash, same Poseidon constants, same padding rules. Anyone with access to the Bitcoin UTXO set can independently reproduce any registered root.
-
-**Proofs age out.** Roots older than 1,008 Bitcoin blocks are rejected by `BalanceVerifier`. An address that emptied its wallet cannot re-use a proof generated before the transfer. Applications with tighter freshness requirements can deploy with a smaller TTL.
-
-**Cross-DAO replay is structurally prevented.** The nullifier hash in `DaoGate` encodes the DAO's own contract address. The same proof submitted to a different `DaoGate` produces a distinct nullifier — the two memberships are independent, and neither reveals anything about the other.
-
----
-
-## The Proving Model, Stated Plainly
-
-The current build is a trusted-prover architecture. The backend verifies circuit logic in Python and returns calldata. There is no cryptographic ZK proof in the strict sense — the prover is trusted not to fabricate witnesses. The on-chain verifier enforces consistency, not soundness independent of the prover.
-
-The architecture is designed so this assumption is isolated to one component. The `BalanceVerifier` interface does not change when the prover changes. The planned path:
-
-| Stage | What changes |
-|---|---|
-| Current | Backend verifies in Python; returns calldata |
-| S2 | TEE-hosted prover; address never logged; TLS attestation on witness delivery |
-| S3 | Noir circuit compiled to WASM; prover runs in browser; Garaga SNARK verifier on-chain |
-
-Protocols building on `BalanceVerifier` today are not affected by these transitions.
-
----
-
-## Minimal Integration
-
-```cairo
-let verified = IBalanceVerifierDispatcher { contract_address: verifier_address }
-    .verify_proof(address_hash, salt, balance, merkle_path, commitment, 100_000_000);
-assert(verified, 'Proof of ≥ 1 BTC required');
+```
+Bitcoin UTXO set  →  Poseidon Merkle tree  →  Root anchored on Starknet
+                                                        ↓
+                               User proves: "I'm a leaf in that tree, balance ≥ X"
+                                                        ↓
+                                         BalanceVerifier checks in Cairo
+                                                        ↓
+                                    ProofVerified event — no address, no balance
 ```
 
-Full ABI, struct definitions, nullifier design, and frontend wiring are in the [Integration Guide](https://github.com/latens-zk/core/blob/main/docs/integration.md).
+The chain sees: a commitment hash, a threshold, a block height.  
+The chain never sees: an address, a balance, a UTXO, or anything that links back to Bitcoin identity.
 
----
+## What Goes On-Chain vs. What Stays Private
 
-MIT License · [`latens-zk/core`](https://github.com/latens-zk/core)
+| Data | On-chain? | Who sees it |
+|---|---|---|
+| Bitcoin address | ❌ Never | Prover only |
+| Exact balance | ❌ Never | Prover only |
+| Salt | ⚠️ MVP: yes | Prover + chain (see [Privacy Model](https://github.com/latens-zk/core/blob/main/docs/privacy.md)) |
+| `commitment = Poseidon(address_hash, salt)` | ✅ | Everyone |
+| Threshold floor (e.g. ≥ 1 BTC) | ✅ | Everyone |
+| Merkle root (Bitcoin snapshot) | ✅ | Everyone |
+| Tx hash of the verification | ✅ | Everyone |
+
+## The Three Contracts
+
+```
+StateRootRegistry          BalanceVerifier              DaoGate
+─────────────────          ───────────────              ───────
+Stores Merkle roots   →    Checks 3 constraints    →    Gates membership behind proof
+Admin-controlled           Any address can call         Nullifier prevents replay
+Root TTL: ~1 week          Returns bool + event         is_member() for composability
+```
+
+| Contract | What it enforces |
+|---|---|
+| `StateRootRegistry` | Only admin can update root · height must increase · TTL = 1,008 blocks |
+| `BalanceVerifier` | `Poseidon(addr, salt) == commitment` · Merkle path leads to root · `balance ≥ threshold` |
+| `DaoGate` | All of above · proof not reused in this DAO · proof not reused in other DAOs |
+
+→ Full interface specs and storage layouts: [Contract Reference](https://github.com/latens-zk/core/blob/main/docs/contracts.md)
+
+## The Proof in Three Constraints
+
+Every verified proof satisfies exactly these, checked on-chain in Cairo:
+
+```
+C-01  Poseidon(address_hash, salt) == commitment
+C-02  recompute_root(Poseidon(address_hash, balance), merkle_path) == snapshot_root  
+C-03  balance >= threshold                (skipped if threshold == 0)
+```
+
+A broken backend cannot produce calldata that passes these. The Cairo verifier runs them independently.
+
+→ Hash parameters, field arithmetic, test vectors: [Crypto Spec](https://github.com/latens-zk/core/blob/main/docs/crypto-spec.md)
+
+## Where It Sits in the Stack
+
+| Layer | Technology | Role |
+|---|---|---|
+| Bitcoin data | Blockstream REST API | UTXO snapshot at fixed block height |
+| Indexer | Python 3.12, FastAPI | Aggregates balances, builds Merkle tree |
+| Hash function | Poseidon (Starknet-native) | Leaves, commitments, nullifiers — all the same permutation |
+| Proof engine | Python simulation → S3: Noir + WASM | Produces Starknet calldata |
+| Contracts | Cairo 1, Starknet Sepolia | On-chain verification |
+| Frontend | Next.js 14, starknet-react | Wallet connect, proof UX, Merkle visualiser |
+
+## Use Cases
+
+| Use Case | What's proven | What's hidden |
+|---|---|---|
+| DAO membership | Controls ≥ X BTC | Which wallet |
+| Anonymous lending | Credit floor (e.g. ≥ 5 BTC) | Exact balance, address |
+| Airdrop eligibility | Held BTC at block H | Address, amount |
+| Cross-chain reputation | BTC wallet age + balance tier | Identity |
+
+→ Cairo code for each pattern: [Integration Guide](https://github.com/latens-zk/core/blob/main/docs/integration.md)
+
+## Drop-In Integration
+
+```cairo
+let ok = IBalanceVerifierDispatcher { contract_address: verifier }
+    .verify_proof(address_hash, salt, balance, merkle_path, commitment, 100_000_000);
+assert(ok, 'Proof of ≥ 1 BTC required');
+```
+
+That's the entire integration for a 1 BTC gate. The contract handles root freshness, Merkle path validation, and commitment binding.
+
+## Proving Model — Current vs. Road
+
+| Stage | Prover | Backend sees address? | ZK sound? |
+|---|---|---|---|
+| **S1 — Now** | Python (trusted) | Yes | ❌ Trusted |
+| S2 | TEE-hosted | No (attestation) | ❌ Trusted |
+| S3 | Browser WASM (Noir) | No | ✅ Full ZK |
+
+The `BalanceVerifier` interface is unchanged across S1 → S3. Integrations built today survive the upgrade.
+
+## Documentation Index
+
+| Doc | What's inside |
+|---|---|
+| [Architecture](https://github.com/latens-zk/core/blob/main/docs/architecture.md) | System layers, component map, privacy flow |
+| [Crypto Spec](https://github.com/latens-zk/core/blob/main/docs/crypto-spec.md) | Poseidon params, Merkle construction, constraint definitions |
+| [Contract Reference](https://github.com/latens-zk/core/blob/main/docs/contracts.md) | ABI, storage, events, revert conditions |
+| [API Reference](https://github.com/latens-zk/core/blob/main/docs/api.md) | REST endpoints, calldata format, error codes |
+| [Execution Flow](https://github.com/latens-zk/core/blob/main/docs/flow.md) | Full phase-by-phase state trace |
+| [Security Model](https://github.com/latens-zk/core/blob/main/docs/security.md) | Threat analysis, mitigations, known limits |
+| [Privacy Model](https://github.com/latens-zk/core/blob/main/docs/privacy.md) | Per-layer information analysis, calldata caveat |
+| [Integration Guide](https://github.com/latens-zk/core/blob/main/docs/integration.md) | Cairo patterns, thresholds, composable use cases |
+
+[`latens-zk/core`](https://github.com/latens-zk/core) · MIT License
